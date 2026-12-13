@@ -31,6 +31,7 @@ _UIA_ControlTypePropertyId = 30003
 _UIA_NamePropertyId = 30005
 _UIA_AutomationIdPropertyId = 30011
 _UIA_IsOffscreenPropertyId = 30022
+_UIA_FrameworkIdPropertyId = 30024
 _UIA_ValueValuePropertyId = 30045
 _UIA_AriaRolePropertyId = 30101
 _UIA_DocumentControlTypeId = 50030
@@ -46,6 +47,7 @@ _AUTHOR_ID_PREFIX = "message-username-"
 # The body a user typed, and the embeds and attachments hanging off it. Both are
 # message content; only the timestamp region sits outside them.
 _CONTENT_ID_PREFIXES = ("message-content-", "message-accessories-")
+_NATIVE_BODY_ID_PREFIX = "message-content-"
 _TIMESTAMP_ID_PREFIX = "message-timestamp-"
 # Each message list item is "chat-messages-<channel id>-<message id>". Message
 # IDs are Discord snowflakes: the creation time in milliseconds since the start
@@ -69,6 +71,17 @@ _POLL_INTERVAL_MS = 500
 # still immediate, because a channel that is still rendering resolves quickly.
 _DISCOVERY_RETRY_MAX_SECONDS = 4.0
 _DISCORD_HOSTS = frozenset({"discord.com", "ptb.discord.com", "canary.discord.com"})
+
+# Discord's native desktop client, Phoenix, draws its own interface and exposes
+# it through AccessKit rather than Chromium. Its tree keeps the main landmark,
+# the message list and Discord's own message IDs, but three things differ: the
+# document carries no channel URL, the "chat-messages-" ID sits on the article
+# rather than on the list item, and the message header has no automation IDs.
+# The framework ID is an identifier the toolkit reports, not presentation text.
+_NATIVE_FRAMEWORK_ID = "AccessKit"
+# Channel identity for the native client, built from the channel ID its message
+# IDs carry. Only the segment after the last "/" is ever compared.
+_NATIVE_CHANNEL_PREFIX = "discord-native:/channels/"
 
 
 MessageIdentity = tuple[str | int, ...]
@@ -183,6 +196,9 @@ class AppModule(appModuleHandler.AppModule):
 		self._channelDocument: Any = None
 		self._messageList: Any = None
 		self._channelDocumentWindowHandle: Any = None
+		# Whether the cached window is the native (AccessKit) client. Set by each
+		# window discovery, alongside the document it found.
+		self._nativeClient = False
 		self._needsBaseline = True
 		self._lastDiscoveryState: str | None = None
 		self._lastPollError: str | None = None
@@ -292,6 +308,10 @@ class AppModule(appModuleHandler.AppModule):
 				root = uia.ElementFromHandle(window_handle)
 				if not root:
 					return self._discoveryFailed("no-uia-root")
+				native = (
+					self._getElementProperty(root, _UIA_FrameworkIdPropertyId, "CurrentFrameworkId")
+					== _NATIVE_FRAMEWORK_ID
+				)
 				document_condition = uia.CreatePropertyCondition(
 					_UIA_ControlTypePropertyId,
 					_UIA_DocumentControlTypeId,
@@ -301,19 +321,25 @@ class AppModule(appModuleHandler.AppModule):
 				document = root.FindFirst(_UIA_TreeScope_Descendants, document_condition)
 				if not document:
 					return self._discoveryFailed("no-documents")
-				value = self._getElementProperty(document, _UIA_ValueValuePropertyId, "CurrentValue")
-				channel_id = self._channelIdentity(value)
-				if channel_id is None and not self._isDiscordPage(value):
-					documents = root.FindAll(_UIA_TreeScope_Descendants, document_condition)
-					if not documents:
-						return self._discoveryFailed("no-documents")
-					document, channel_id = self._findChannelDocument(documents)
+				if native:
+					# The native client's document has no URL. Its channel comes from
+					# the message IDs in the list, read on every poll below.
+					channel_id = None
+				else:
+					value = self._getElementProperty(document, _UIA_ValueValuePropertyId, "CurrentValue")
+					channel_id = self._channelIdentity(value)
+					if channel_id is None and not self._isDiscordPage(value):
+						documents = root.FindAll(_UIA_TreeScope_Descendants, document_condition)
+						if not documents:
+							return self._discoveryFailed("no-documents")
+						document, channel_id = self._findChannelDocument(documents)
+				self._nativeClient = native
 				self._channelRoot = root if document is not None else None
 				self._channelDocument = document
 				self._channelDocumentWindowHandle = window_handle if document is not None else None
 				if document is None:
 					return self._discoveryFailed("no-channel-document")
-			if channel_id is None:
+			if channel_id is None and not self._nativeClient:
 				# Discord's own document on a page without a channel, such as Friends
 				# or settings. It stays cached, so no window search runs until the
 				# user opens a channel and its Value changes.
@@ -324,7 +350,15 @@ class AppModule(appModuleHandler.AppModule):
 			if message_list is None:
 				self._noteDiscoveryState("no-message-list")
 				return None
-			snapshot = self._readSnapshot(uia.RawViewWalker, message_list, channel_id, history)
+			walker = uia.RawViewWalker
+			if self._nativeClient:
+				channel_id = self._nativeChannelIdentity(walker, message_list)
+			if channel_id is None:
+				# A native channel with no messages: there is no channel ID to key a
+				# snapshot by, so the first message to arrive is a baseline.
+				self._noteDiscoveryState("no-channel-messages")
+				return None
+			snapshot = self._readSnapshot(walker, message_list, channel_id, history)
 			self._discoveryFailures = 0
 			if snapshot is None:
 				# The list holds another channel's messages: the user switched
@@ -486,6 +520,10 @@ class AppModule(appModuleHandler.AppModule):
 		except Exception:
 			self._invalidateChannelDocument()
 			return None, None
+		if self._nativeClient:
+			# The read above only proves the document is still attached. The
+			# native client's channel is read from its message list instead.
+			return self._channelDocument, None
 		channel_id = self._channelIdentity(value)
 		if channel_id is not None or self._isDiscordPage(value):
 			return self._channelDocument, channel_id
@@ -567,7 +605,7 @@ class AppModule(appModuleHandler.AppModule):
 			and len(collected) < self.MAX_SNAPSHOT_MESSAGES
 		):
 			iterations += 1
-			identity = self._itemIdentity(child)
+			identity = self._itemIdentity(child, walker)
 			if stop is not None and stop(identity):
 				collected.reverse()
 				return collected, identity
@@ -746,9 +784,24 @@ class AppModule(appModuleHandler.AppModule):
 					scan.author = self._firstNamedDescendant(walker, element)
 				return
 			if automation_id.startswith(_CONTENT_ID_PREFIXES):
+				# The native client names its message body after exactly the text
+				# Discord renders there: no header, timestamp or toolbar. It has no
+				# description elements to collect, so the body is taken whole.
+				if self._nativeClient and automation_id.startswith(_NATIVE_BODY_ID_PREFIX):
+					name = self._getElementProperty(element, _UIA_NamePropertyId, "CurrentName")
+					if isinstance(name, str) and name.strip():
+						scan.parts.append(name.strip())
+						return
 				in_content = True
 
 		role = self._getElementProperty(element, _UIA_AriaRolePropertyId, "CurrentAriaRole")
+		if self._nativeClient and depth == 1 and isinstance(role, str) and role.casefold() == "heading":
+			# The native client's message header: the author button first, then
+			# the short and long timestamps, none of them with automation IDs. Only
+			# the author is taken; the timestamps are never spoken.
+			if not scan.author:
+				scan.author = self._firstNamedDescendant(walker, walker.GetFirstChildElement(element))
+			return
 		if isinstance(role, str) and role.casefold() == "description":
 			# Hidden text is skipped only outside Discord's labelled content regions.
 			# Inside them, offscreen means nothing useful: Chromium marks an entire
@@ -859,20 +912,48 @@ class AppModule(appModuleHandler.AppModule):
 				self._propertyReadFailures += 1
 				return ""
 
-	def _itemIdentity(self, element: Any) -> MessageIdentity | None:
+	def _itemIdentity(self, element: Any, walker: Any = None) -> MessageIdentity | None:
 		"""Return a list item's Discord message ID, else its UIA runtime ID.
 
 		The message ID survives Discord re-rendering the item, which gives it a
 		new runtime ID. The channel ID rides along so a list caught mid-switch
 		cannot pass one channel's messages off as another's. Dividers and other
 		non-message children have no message ID and fall back to their runtime ID.
+
+		The native client puts the message ID on the item's article instead, so
+		there the article is consulted when the list item itself carries none.
 		"""
+		identity = self._messageIdentity(element)
+		if identity is None and self._nativeClient and walker is not None:
+			article = self._articleElement(walker, element)
+			if article is not None:
+				identity = self._messageIdentity(article)
+		return identity if identity is not None else self._runtimeIdentity(element)
+
+	def _messageIdentity(self, element: Any) -> MessageIdentity | None:
+		"""Return the Discord message ID an element's own automation ID carries."""
 		automation_id = self._getElementProperty(element, _UIA_AutomationIdPropertyId, "CurrentAutomationId")
 		if isinstance(automation_id, str):
 			match = _MESSAGE_ITEM_ID.fullmatch(automation_id)
 			if match:
 				return ("message", int(match.group(2)), match.group(1))
-		return self._runtimeIdentity(element)
+		return None
+
+	def _nativeChannelIdentity(self, walker: Any, message_list: Any) -> str | None:
+		"""Return the native client's channel, named by its newest message's ID.
+
+		Every message ID carries its channel ID, and the snapshot check rejects
+		any message from another channel, so the newest one alone is enough.
+		"""
+		child = walker.GetLastChildElement(message_list)
+		for _ in range(self.MAX_ARTICLE_SIBLINGS):
+			if not child:
+				break
+			identity = self._itemIdentity(child, walker)
+			if identity is not None and _messageId(identity) is not None:
+				return f"{_NATIVE_CHANNEL_PREFIX}{identity[2]}"
+			child = walker.GetPreviousSiblingElement(child)
+		return None
 
 	@staticmethod
 	def _runtimeIdentity(element: Any) -> MessageIdentity | None:

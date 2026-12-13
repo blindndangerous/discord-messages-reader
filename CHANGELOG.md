@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Support for Discord's new native desktop app (Phoenix, 2.0). Phoenix no
+  longer runs on Chromium; it draws its own interface and exposes it through
+  AccessKit. The add-on recognises it by the framework the window reports, and
+  reads the channel from Discord's message IDs instead of a page URL. Messages
+  are composed from the author in each message header and the message body,
+  with timestamps, date separators and the action toolbar left out. A quiet
+  poll measured about 2 ms and a cold channel baseline about 60 ms. The
+  Electron app is unchanged.
+
 ## [2.2.0] - 2026-10-08
 
 ### Fixed

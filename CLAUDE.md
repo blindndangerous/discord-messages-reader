@@ -14,6 +14,7 @@ tests/
   test_uia.py               - Structural UIA snapshot tests
   test_history.py           - Alt+1-0 history-reading tests
   test_incremental.py       - Poll cost: incremental reads and discovery backoff
+  test_native.py            - Discord's native (Phoenix/AccessKit) client
   test_smoke.py             - Lifecycle and event handler smoke tests
   test_build.py             - Packaging and path-safety tests
   test_compatibility.py     - PTB/Canary re-export tests
@@ -111,6 +112,18 @@ Then restart NVDA (Ctrl+Alt+N) to reload.
   message being sent with a new list item carrying a larger ID; a seen message
   that vanished while an unseen one with identical text appeared is that
   replacement and is not announced again.
+- **Native client (Phoenix)**: Discord 2.0 on Windows is a native GPUI app
+  (window class `Zed::Window`) whose UIA tree comes from AccessKit, still under
+  `Discord.exe`. It is detected by the root's UIA `FrameworkId` being
+  `AccessKit`, never by text. Its tree keeps the `main` landmark, the list and
+  `chat-messages-<channel>-<message>`, with three differences handled behind
+  `_nativeClient`: the document has no URL (the channel ID comes from the newest
+  message ID, as `discord-native:/channels/<id>`); the message ID is on the
+  article, not the list item; and the header is a `heading` (author button, then
+  short and long timestamps) with no automation IDs, while `message-content-`
+  carries the whole body as its `Name` and has no `description` children.
+  Gate Phoenix-only rules on `_nativeClient` so the Electron path is untouched.
+  An empty native channel has no channel ID, so its first message is a baseline.
 - **Silent baselines** apply on startup, channel changes, foreground return,
   unmute, and recovery. Existing content must never be announced as new.
 - **`core.callLater`** is used for all timer scheduling. It is thread-safe
