@@ -7,14 +7,14 @@ An NVDA add-on that automatically announces incoming Discord chat messages as th
 
 ## How It Works
 
-Discord is built on Chromium/Electron. NVDA's standard accessibility hooks can become unreliable for the message list when focus is in the chat input field. This add-on reads Discord's UI Automation (UIA) tree every 500 milliseconds. It tracks structurally identified message nodes per channel, announces newly added entries in order, and establishes a silent baseline when Discord starts, changes channel, returns to the foreground, or is unmuted.
+NVDA's standard accessibility hooks can become unreliable for Discord's message list when focus is in the chat input field. This add-on reads Discord's UI Automation (UIA) tree every 500 milliseconds. It tracks structurally identified message nodes per channel, announces newly added entries in order, and establishes a silent baseline when Discord starts, changes channel, returns to the foreground, or is unmuted.
 
 Announcements use NVDA's standard message API, so they are presented through both speech and braille without forcing highest-priority speech.
 
 ## Requirements
 
 - NVDA 2026.1 or later (tested with NVDA 2026.2)
-- Discord (stable, PTB, or Canary builds)
+- Discord (stable, PTB, or Canary builds), either the Electron app or the native Phoenix app (2.0)
 - A Windows version supported by NVDA 2026.1
 
 ## Installation
