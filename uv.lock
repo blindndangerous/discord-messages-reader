@@ -1,6 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.15.2, <3.16"
+requires-python = ">=3.15.3, <3.16"
 
 [[package]]
 name = "ast-serialize"
